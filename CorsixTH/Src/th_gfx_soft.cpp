@@ -495,12 +495,41 @@ struct SDL_Texture {
   uint8_t* a;
 };
 
-void SDL_DestroyTexture(SDL_Texture* texture) {
-  if (!texture) return;
-  th_soft_image_bytes -= static_cast<size_t>(texture->w) * texture->h * 3;
+namespace {
+
+// While a frame is recorded (drawing in bands), what the recorded operations
+// point to must stay until they are played back: frees wait until then.
+bool frame_recording = false;
+std::vector<std::pair<void*, void (*)(void*)>> frees_after_frame;
+
+template <typename T>
+void free_array(T* p) {
+  if (p == nullptr) return;
+  if (frame_recording) {
+    frees_after_frame.emplace_back(
+        p, [](void* q) { delete[] static_cast<T*>(q); });
+  } else {
+    delete[] p;
+  }
+}
+
+void destroy_texture_now(void* q) {
+  SDL_Texture* texture = static_cast<SDL_Texture*>(q);
   delete[] texture->rgb;
   delete[] texture->a;
   delete texture;
+}
+
+}  // namespace
+
+void SDL_DestroyTexture(SDL_Texture* texture) {
+  if (!texture) return;
+  th_soft_image_bytes -= static_cast<size_t>(texture->w) * texture->h * 3;
+  if (frame_recording) {
+    frees_after_frame.emplace_back(texture, destroy_texture_now);
+  } else {
+    destroy_texture_now(texture);
+  }
 }
 
 namespace {
@@ -614,10 +643,21 @@ const char* render_target::get_renderer_details() const { return "software"; }
 const char* render_target::get_last_error() { return "software renderer"; }
 
 bool render_target::start_frame() {
-  pixels = th_soft_frame_begin(width, height, &stride);
+  frame = pixels = th_soft_frame_begin(width, height, &stride);
+  frame_pitch = stride;
   while (!clip_rects.empty()) clip_rects.pop();
   clip = {0, 0, width, height};
-  if (!pixels || !th_soft_frame_clear()) fill_black();
+  if (!pixels) return true;
+  band = th_soft_band_buffer(width, &band_rows);
+  recording = band != nullptr && band_rows > 0;
+  frame_recording = recording;
+  if (recording) {
+    ops.clear();
+    recorded_points.clear();
+    // Each band starts black, as the frame would.
+  } else if (!th_soft_frame_clear()) {
+    fill_black();
+  }
   return true;
 }
 
@@ -627,8 +667,84 @@ bool render_target::end_frame() {
     blend_rect({0, 0, width, height},
                palette::pack_argb(128, 51, 51, 255));
   }
+  if (recording) play_back();
   th_soft_frame_end();
   return true;
+}
+
+void render_target::record(const draw_op& op) {
+  if (op.clip.w <= 0 || op.clip.h <= 0) return;
+  ops.push_back(op);
+}
+
+// Plays the frame's operations back band by band in the band buffer, and copies
+// each band into the frame. The operations draw exactly as they would have into
+// the frame, in the same order: only rows outside the band are left out.
+void render_target::play_back() {
+  recording = false;
+  const int bands = (height + band_rows - 1) / band_rows;
+  if (static_cast<int>(band_ops.size()) < bands) band_ops.resize(bands);
+  for (int b = 0; b < bands; ++b) band_ops[b].clear();
+  for (uint32_t i = 0; i < ops.size(); ++i) {
+    const SDL_Rect& c = ops[i].clip;
+    int b0 = c.y / band_rows, b1 = (c.y + c.h - 1) / band_rows;
+    for (int b = b0; b <= b1 && b < bands; ++b) band_ops[b].push_back(i);
+  }
+  for (int b = 0; b < bands; ++b) {
+    const int y0 = b * band_rows;
+    const int rows = std::min(band_rows, height - y0);
+    // The band as if it were the frame: row y is at pixels + y * stride.
+    stride = width;
+    pixels = band - static_cast<ptrdiff_t>(y0) * stride;
+    std::memset(band, 0, static_cast<size_t>(rows) * width * sizeof(uint16_t));
+    const SDL_Rect band_rect = {0, y0, width, rows};
+    for (uint32_t i : band_ops[b]) {
+      if (intersect(ops[i].clip, band_rect, &clip)) play(ops[i]);
+    }
+    // The platform puts the band into the frame (perhaps with DMA, while the
+    // next band is drawn in another buffer).
+    band = th_soft_band_done(band, y0, rows);
+    if (band == nullptr) break;
+  }
+  pixels = frame;
+  stride = frame_pitch;
+  clip = {0, 0, width, height};
+  frame_recording = false;
+  for (auto& f : frees_after_frame) f.second(f.first);
+  frees_after_frame.clear();
+}
+
+void render_target::play(const draw_op& op) {
+  switch (op.type) {
+    case draw_op::kind::fill:
+      fill_all(static_cast<uint16_t>(op.colour), clip.y, clip.y + clip.h);
+      break;
+    case draw_op::kind::rect:
+      blend_rect(op.dst, op.colour);
+      break;
+    case draw_op::kind::indexed:
+      draw_indexed_at(static_cast<const uint8_t*>(op.data), op.data_width,
+                      op.lut, op.alpha, op.remap, op.src, op.dst, op.flags,
+                      op.colour, op.row_bounds);
+      break;
+    case draw_op::kind::texture:
+      draw_texture_at(static_cast<const SDL_Texture*>(op.data), op.src, op.dst,
+                      op.flags);
+      break;
+    case draw_op::kind::points: {
+      uint16_t col = static_cast<uint16_t>(op.colour);
+      unsigned a = op.flags;
+      for (uint32_t i = op.first; i < op.first + op.count; ++i) {
+        int x = recorded_points[i] & 0xFFFF, y = recorded_points[i] >> 16;
+        if (x < clip.x || y < clip.y || x >= clip.x + clip.w ||
+            y >= clip.y + clip.h)
+          continue;
+        uint16_t* p = pixels + y * stride + x;
+        *p = a >= 0xFF ? col : blend565(*p, col, a);
+      }
+      break;
+    }
+  }
 }
 
 bool render_target::fill_black() { return fill_colour(0); }
@@ -636,7 +752,21 @@ bool render_target::fill_black() { return fill_colour(0); }
 bool render_target::fill_colour(uint32_t colour) {
   if (!pixels) return false;
   uint16_t c = palette::to_rgb565(colour);
-  for (int y = 0; y < height; ++y) {
+  if (recording) {
+    draw_op op{};
+    op.type = draw_op::kind::fill;
+    op.clip = {0, 0, width, height};
+    op.colour = c;
+    record(op);
+    return true;
+  }
+  fill_all(c, 0, height);
+  return true;
+}
+
+// Rows y0 to y1 of the target in one colour, whatever the clip.
+void render_target::fill_all(uint16_t c, int y0, int y1) {
+  for (int y = y0; y < y1; ++y) {
     uint16_t* row = pixels + y * stride;
     if (c == 0) {
       std::memset(row, 0, width * sizeof(uint16_t));
@@ -644,7 +774,6 @@ bool render_target::fill_colour(uint32_t colour) {
       std::fill(row, row + width, c);
     }
   }
-  return true;
 }
 
 void render_target::set_blue_filter_active(bool bActivate) {
@@ -656,6 +785,15 @@ void render_target::set_window_grab(bool bActivate) {}
 void render_target::blend_rect(const SDL_Rect& rc, uint32_t iColour) {
   SDL_Rect c;
   if (!pixels || !intersect(rc, clip, &c)) return;
+  if (recording) {
+    draw_op op{};
+    op.type = draw_op::kind::rect;
+    op.clip = c;
+    op.dst = rc;
+    op.colour = iColour;
+    record(op);
+    return;
+  }
   uint16_t col = palette::to_rgb565(iColour);
   unsigned a = palette::get_alpha(iColour);
   if (a == 0) return;
@@ -789,6 +927,23 @@ void render_target::draw(SDL_Texture* pTexture, const SDL_Rect* prcSrcRect,
       prcSrcRect ? *prcSrcRect : SDL_Rect{0, 0, pTexture->w, pTexture->h};
   SDL_Rect dst;
   getEnclosingScaleRect(prcDstRect, draw_scale(), &dst);
+  if (recording) {
+    draw_op op{};
+    if (!intersect(dst, clip, &op.clip)) return;
+    op.type = draw_op::kind::texture;
+    op.src = src;
+    op.dst = dst;
+    op.flags = static_cast<uint32_t>(iFlags);
+    op.data = pTexture;
+    record(op);
+    return;
+  }
+  draw_texture_at(pTexture, src, dst, static_cast<uint32_t>(iFlags));
+}
+
+void render_target::draw_texture_at(const SDL_Texture* pTexture,
+                                    const SDL_Rect& src, const SDL_Rect& dst,
+                                    uint32_t iFlags) {
   const uint16_t* rgb = pTexture->rgb;
   const uint8_t* a = pTexture->a;
   const int tw = pTexture->w;
@@ -840,6 +995,34 @@ void render_target::draw_indexed(const uint8_t* pPixels, int iWidth,
   if (!pixels || !pPixels) return;
   SDL_Rect dst;
   getEnclosingScaleRect(&rcDst, draw_scale(), &dst);
+  if (recording) {
+    draw_op op{};
+    if (!intersect(dst, clip, &op.clip)) return;
+    op.type = draw_op::kind::indexed;
+    op.src = rcSrc;
+    op.dst = dst;
+    op.flags = iFlags;
+    op.colour = iColourMod;
+    op.data = pPixels;
+    op.data_width = iWidth;
+    op.lut = pLut;
+    op.alpha = pAlpha;
+    op.remap = pRemap;
+    op.row_bounds = pRowBounds;
+    record(op);
+    return;
+  }
+  draw_indexed_at(pPixels, iWidth, pLut, pAlpha, pRemap, rcSrc, dst, iFlags,
+                  iColourMod, pRowBounds);
+}
+
+void render_target::draw_indexed_at(const uint8_t* pPixels, int iWidth,
+                                    const uint16_t* pLut,
+                                    const uint8_t* pAlpha,
+                                    const uint8_t* pRemap,
+                                    const SDL_Rect& rcSrc, const SDL_Rect& dst,
+                                    uint32_t iFlags, uint32_t iColourMod,
+                                    const uint16_t* pRowBounds) {
 
   // Fast path: unscaled, not flipped upside down, opaque, no colour change.
   // Rows are drawn between their first and last visible pixel (pRowBounds),
@@ -908,10 +1091,20 @@ void render_target::draw_line(line_sequence* pLine, int iX, int iY) {
                                             pLine->blue));
   unsigned a = pLine->alpha;
   double scale = draw_scale();
+  // Recording: the points, and the rows they are on.
+  const uint32_t first = static_cast<uint32_t>(recorded_points.size());
+  int min_y = height, max_y = -1;
   auto plot = [&](int x, int y) {
     if (x < clip.x || y < clip.y || x >= clip.x + clip.w ||
         y >= clip.y + clip.h)
       return;
+    if (recording) {
+      recorded_points.push_back(static_cast<uint32_t>(y) << 16 |
+                                static_cast<uint32_t>(x));
+      min_y = std::min(min_y, y);
+      max_y = std::max(max_y, y);
+      return;
+    }
     uint16_t* p = pixels + y * stride + x;
     *p = a >= 0xFF ? col : blend565(*p, col, a);
   };
@@ -946,6 +1139,16 @@ void render_target::draw_line(line_sequence* pLine, int iX, int iY) {
     lastX = op.x;
     lastY = op.y;
   }
+  if (recording && max_y >= 0) {
+    draw_op o{};
+    o.type = draw_op::kind::points;
+    o.clip = {clip.x, min_y, clip.w, max_y - min_y + 1};
+    o.colour = col;
+    o.flags = a;
+    o.first = first;
+    o.count = static_cast<uint32_t>(recorded_points.size()) - first;
+    record(o);
+  }
 }
 
 std::unique_ptr<render_target::scoped_buffer>
@@ -958,7 +1161,7 @@ double render_target::draw_scale() const { return global_scale_factor; }
 
 raw_bitmap::~raw_bitmap() {
   if (pixel_data) th_soft_image_bytes -= static_cast<size_t>(width) * height;
-  delete[] pixel_data;
+  free_array(pixel_data);
   SDL_DestroyTexture(texture);
 }
 
@@ -974,7 +1177,7 @@ void raw_bitmap::load_from_th_file(const uint8_t* pPixelData,
     throw std::invalid_argument("pEventualCanvas cannot be null");
   }
   if (pixel_data) th_soft_image_bytes -= static_cast<size_t>(width) * height;
-  delete[] pixel_data;
+  free_array(pixel_data);
   pixel_data = new uint8_t[iPixelDataLength];
   th_soft_image_bytes += iPixelDataLength;
   std::memcpy(pixel_data, pPixelData, iPixelDataLength);
@@ -1014,10 +1217,10 @@ void sprite_sheet::_freeSingleSprite(size_t iNumber) {
   delete[] s.data;
   s.data = nullptr;
   if (s.indexed) th_soft_image_bytes -= static_cast<size_t>(s.width) * s.height;
-  delete[] s.indexed;
+  free_array(s.indexed);
   s.indexed = nullptr;
   if (s.row_bounds) th_soft_image_bytes -= static_cast<size_t>(s.height) * 4;
-  delete[] s.row_bounds;
+  free_array(s.row_bounds);
   s.row_bounds = nullptr;
 }
 

@@ -43,6 +43,15 @@ extern "C" void th_soft_frame_end(void);
 //! Make the frame from th_soft_frame_begin() black, faster than the CPU can
 //! (a DMA engine). 0: can't, the renderer does it.
 extern "C" int th_soft_frame_clear(void);
+//! A buffer in fast memory for drawing the frame in bands of *rows full rows
+//! of \p width pixels (the platform keeps it); nullptr: draw straight into
+//! the frame. With a band buffer the renderer records a frame's drawing and
+//! plays it back band by band at the end.
+extern "C" uint16_t* th_soft_band_buffer(int width, int* rows);
+//! \p band holds frame rows \p y0 to \p y0 + \p rows: put them into the
+//! frame (before th_soft_frame_end() returns). Returns the buffer for the next
+//! band, which may be another one.
+extern "C" uint16_t* th_soft_band_done(uint16_t* band, int y0, int rows);
 //! The platform draws the mouse cursor itself, over the finished frame, so it
 //! moves with the mouse and not with the game's frame rate. \p px and \p alpha
 //! are \p w x \p h, kept by the caller until the next call; nullptr: none.
@@ -414,6 +423,46 @@ class render_target {
   //! Scale a rectangle and clip it against the current clip; false if empty.
   bool clip_dest(const SDL_Rect& rcDst, SDL_Rect* pOut) const;
   void blend_rect(const SDL_Rect& rc, uint32_t iColour);
+
+  //! One recorded drawing operation (see th_soft_band_buffer()). Rects are in
+  //! screen pixels, already scaled; clip is the operation's clip, already
+  //! intersected with its destination.
+  struct draw_op {
+    enum class kind : uint8_t { fill, rect, indexed, texture, points } type;
+    SDL_Rect clip;
+    SDL_Rect src;
+    SDL_Rect dst;
+    uint32_t flags;
+    uint32_t colour;  ///< fill/rect/points colour, or the colour mod
+    const void* data;  ///< indexed pixels, or the SDL_Texture
+    int data_width;
+    const uint16_t* lut;
+    const uint8_t* alpha;
+    const uint8_t* remap;
+    const uint16_t* row_bounds;
+    uint32_t first;  ///< points: first and count in recorded_points
+    uint32_t count;
+  };
+  void record(const draw_op& op);
+  void play(const draw_op& op);
+  void play_back();
+  void draw_indexed_at(const uint8_t* pPixels, int iWidth, const uint16_t* pLut,
+                       const uint8_t* pAlpha, const uint8_t* pRemap,
+                       const SDL_Rect& rcSrc, const SDL_Rect& dst,
+                       uint32_t iFlags, uint32_t iColourMod,
+                       const uint16_t* pRowBounds);
+  void draw_texture_at(const SDL_Texture* pTexture, const SDL_Rect& src,
+                       const SDL_Rect& dst, uint32_t iFlags);
+  void fill_all(uint16_t colour, int y0, int y1);
+
+  bool recording{false};       ///< drawing is recorded, for bands
+  uint16_t* frame{nullptr};    ///< the platform's frame
+  uint16_t* band{nullptr};     ///< the band buffer
+  int frame_pitch{0};          ///< the frame's stride
+  int band_rows{0};
+  std::vector<draw_op> ops;
+  std::vector<uint32_t> recorded_points;  ///< y << 16 | x
+  std::vector<std::vector<uint32_t>> band_ops;  ///< per band: indices in ops
 
   uint16_t* pixels{nullptr};
   int stride{0};

@@ -1335,7 +1335,9 @@ namespace {
         the node temperature and \c 1 part of the external temperature.
 */
 void merge_temperatures(map_tile& node, size_t temp_idx, uint32_t other_temp,
-                        double ratio) {
+                        uint32_t ratio) {
+  // In integers: the same result as in double (both round down), and much
+  // faster on a CPU without a double precision FPU.
   const uint32_t node_temp = node.aiTemperature[temp_idx];
   node.aiTemperature[temp_idx] =
       static_cast<uint16_t>(((node_temp * (ratio - 1)) + other_temp) / ratio);
@@ -1368,7 +1370,7 @@ void level_map::update_temperatures(uint16_t iAirTemperature,
         iNeighbourSum, pNode->flags.can_travel_w, -1, pNode, iPrevTemp);
 
     uint32_t iMergeTemp = 0;
-    double mergeRatio = 100;
+    uint32_t mergeRatio = 100;
     if (pNode->flags.hospital) {
       bool hasRadiator = false;
       for (auto thob : pNode->objects) {

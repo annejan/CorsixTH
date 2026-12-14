@@ -40,6 +40,9 @@ SOFTWARE.
 extern "C" uint16_t* th_soft_frame_begin(int width, int height, int* stride);
 //! The frame is complete: show it.
 extern "C" void th_soft_frame_end(void);
+//! Make the frame from th_soft_frame_begin() black, faster than the CPU can
+//! (a DMA engine). 0: can't, the renderer does it.
+extern "C" int th_soft_frame_clear(void);
 //! The platform draws the mouse cursor itself, over the finished frame, so it
 //! moves with the mouse and not with the game's frame rate. \p px and \p alpha
 //! are \p w x \p h, kept by the caller until the next call; nullptr: none.
@@ -395,7 +398,8 @@ class render_target {
                     const uint16_t* pLut, const uint8_t* pAlpha,
                     const uint8_t* pRemap, const SDL_Rect& rcSrc,
                     const SDL_Rect& rcDst, uint32_t iFlags,
-                    uint32_t iColourMod = 0xFFFFFF);
+                    uint32_t iColourMod = 0xFFFFFF,
+                    const uint16_t* pRowBounds = nullptr);
 
   std::unique_ptr<scoped_buffer> begin_intermediate_drawing(int iX, int iY,
                                                             int iWidth,
@@ -641,6 +645,7 @@ class sprite_sheet {
     //! Data of the sprite.
     const uint8_t* data;  ///< Full colour (encoded) data, or nullptr.
     uint8_t* indexed;     ///< Legacy 8bpp pixels, or nullptr.
+    uint16_t* row_bounds;  ///< Per row of indexed: first and past-last visible column.
 
     //! Alternative palette (if available).
     const uint8_t* alt_palette_map;

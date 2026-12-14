@@ -137,6 +137,10 @@ void intersectRect(const SDL_Rect& a, const SDL_Rect& b, SDL_Rect* out) {
  */
 void getEnclosingScaleRect(const SDL_Rect* rect, double scale_factor,
                            SDL_Rect* dst_rect) {
+  if (scale_factor == 1.0) {  // the usual case, without double arithmetic
+    *dst_rect = *rect;
+    return;
+  }
   // When scaling a rect, we use the scaled position of the bottom-right corner
   // to determine the size depending on where on the screen the rect is. Compute
   // width and height first so that we can support when rect == dst_rect.
@@ -613,7 +617,7 @@ bool render_target::start_frame() {
   pixels = th_soft_frame_begin(width, height, &stride);
   while (!clip_rects.empty()) clip_rects.pop();
   clip = {0, 0, width, height};
-  fill_black();
+  if (!pixels || !th_soft_frame_clear()) fill_black();
   return true;
 }
 
@@ -796,34 +800,91 @@ void render_target::draw(SDL_Texture* pTexture, const SDL_Rect* prcSrcRect,
        });
 }
 
+namespace {
+
+//! One row of 8 bpp pixels onto RGB565, left to right.
+template <bool remap>
+inline void draw_indexed_run(const uint8_t* in, uint16_t* out, int n,
+                             const uint16_t* lut, const uint8_t* alpha,
+                             const uint8_t* remap_table) {
+  auto put = [&](int i) {
+    uint8_t idx = in[i];
+    if (remap && idx != 0xFF) idx = remap_table[idx];
+    unsigned a = alpha[idx];
+    if (a == 0xFF) {
+      out[i] = lut[idx];
+    } else if (a) {
+      out[i] = blend565(out[i], lut[idx], a);
+    }
+  };
+  int i = 0;
+  while (i < n && (reinterpret_cast<uintptr_t>(in + i) & 3)) put(i++);
+  for (; i + 4 <= n; i += 4) {
+    if (*reinterpret_cast<const uint32_t*>(in + i) == 0xFFFFFFFFu) continue;
+    put(i);
+    put(i + 1);
+    put(i + 2);
+    put(i + 3);
+  }
+  while (i < n) put(i++);
+}
+
+}  // namespace
+
 void render_target::draw_indexed(const uint8_t* pPixels, int iWidth,
                                  int iHeight, const uint16_t* pLut,
                                  const uint8_t* pAlpha, const uint8_t* pRemap,
                                  const SDL_Rect& rcSrc, const SDL_Rect& rcDst,
-                                 uint32_t iFlags, uint32_t iColourMod) {
+                                 uint32_t iFlags, uint32_t iColourMod,
+                                 const uint16_t* pRowBounds) {
   if (!pixels || !pPixels) return;
   SDL_Rect dst;
   getEnclosingScaleRect(&rcDst, draw_scale(), &dst);
 
-  // Fast path: unscaled, not flipped, opaque, no remap or colour change.
+  // Fast path: unscaled, not flipped upside down, opaque, no colour change.
+  // Rows are drawn between their first and last visible pixel (pRowBounds),
+  // and four transparent pixels (0xFF) at a time are skipped.
   if (dst.w == rcSrc.w && dst.h == rcSrc.h &&
-      !(iFlags & (thdf_flip_horizontal | thdf_flip_vertical | thdf_alpha_50 |
-                  thdf_alpha_75)) &&
-      !pRemap && iColourMod == no_colour_mod) {
+      !(iFlags & (thdf_flip_vertical | thdf_alpha_50 | thdf_alpha_75)) &&
+      iColourMod == no_colour_mod) {
     SDL_Rect c;
     if (!intersect(dst, clip, &c)) return;
+    const bool flip = (iFlags & thdf_flip_horizontal) != 0;
     for (int y = c.y; y < c.y + c.h; ++y) {
-      const uint8_t* in = pPixels +
-                          static_cast<size_t>(rcSrc.y + y - dst.y) * iWidth +
-                          rcSrc.x + (c.x - dst.x);
-      uint16_t* out = pixels + y * stride + c.x;
-      for (int x = 0; x < c.w; ++x) {
-        uint8_t idx = in[x];
-        unsigned a = pAlpha[idx];
-        if (a == 0xFF) {
-          out[x] = pLut[idx];
-        } else if (a) {
-          out[x] = blend565(out[x], pLut[idx], a);
+      const int sy = rcSrc.y + y - dst.y;
+      const uint8_t* row = pPixels + static_cast<size_t>(sy) * iWidth;
+      int s0, s1;  // the source columns to draw
+      if (!flip) {
+        s0 = rcSrc.x + (c.x - dst.x);
+      } else {
+        s0 = rcSrc.x + rcSrc.w - (c.x - dst.x) - c.w;
+      }
+      s1 = s0 + c.w;
+      if (pRowBounds) {
+        s0 = std::max(s0, static_cast<int>(pRowBounds[2 * sy]));
+        s1 = std::min(s1, static_cast<int>(pRowBounds[2 * sy + 1]));
+        if (s0 >= s1) continue;
+      }
+      uint16_t* out_row = pixels + y * stride;
+      if (!flip) {
+        uint16_t* out = out_row + dst.x + (s0 - rcSrc.x);
+        if (pRemap) {
+          draw_indexed_run<true>(row + s0, out, s1 - s0, pLut, pAlpha, pRemap);
+        } else {
+          draw_indexed_run<false>(row + s0, out, s1 - s0, pLut, pAlpha, pRemap);
+        }
+      } else {
+        // Source column sx lands on dst.x + rcSrc.x + rcSrc.w - 1 - sx.
+        uint16_t* out = out_row + dst.x + rcSrc.x + rcSrc.w - 1 - s0;
+        for (int sx = s0; sx < s1; ++sx, --out) {
+          uint8_t idx = row[sx];
+          if (pRemap && idx != 0xFF) idx = pRemap[idx];
+          unsigned a = pAlpha[idx];
+          if (a == 0xFF) {
+            *out = pLut[idx];
+          } else if (a) {
+            *out = blend565(*out, pLut[idx], a);
+          }
         }
       }
     }
@@ -955,6 +1016,9 @@ void sprite_sheet::_freeSingleSprite(size_t iNumber) {
   if (s.indexed) th_soft_image_bytes -= static_cast<size_t>(s.width) * s.height;
   delete[] s.indexed;
   s.indexed = nullptr;
+  if (s.row_bounds) th_soft_image_bytes -= static_cast<size_t>(s.height) * 4;
+  delete[] s.row_bounds;
+  s.row_bounds = nullptr;
 }
 
 void sprite_sheet::_freeSprites() {
@@ -985,6 +1049,7 @@ bool sprite_sheet::set_sprite_count(size_t iCount, render_target* pCanvas) {
     spr.alt_texture = nullptr;
     spr.data = nullptr;
     spr.indexed = nullptr;
+    spr.row_bounds = nullptr;
     spr.alt_palette_map = nullptr;
     spr.sprite_flags = thdf_alt32_plain;
     spr.width = 0;
@@ -1039,6 +1104,18 @@ bool sprite_sheet::load_from_th_file(const uint8_t* pTableData,
     pSprite->indexed = new uint8_t[n];
     th_soft_image_bytes += n;
     std::memcpy(pSprite->indexed, pData.data(), n);
+    // Each row's first visible column and the one past its last (0xFF is
+    // transparent), so drawing can skip the empty ends.
+    pSprite->row_bounds = new uint16_t[2 * pSprite->height];
+    th_soft_image_bytes += static_cast<size_t>(pSprite->height) * 4;
+    for (int y = 0; y < pSprite->height; ++y) {
+      const uint8_t* r = pData.data() + static_cast<size_t>(y) * pSprite->width;
+      int lo = 0, hi = pSprite->width;
+      while (lo < hi && r[lo] == 0xFF) ++lo;
+      while (hi > lo && r[hi - 1] == 0xFF) --hi;
+      pSprite->row_bounds[2 * y] = static_cast<uint16_t>(lo);
+      pSprite->row_bounds[2 * y + 1] = static_cast<uint16_t>(hi);
+    }
   }
   return true;
 }
@@ -1188,7 +1265,8 @@ void sprite_sheet::draw_sprite(render_target* pCanvas, size_t iSprite, int iX,
     if (spr.indexed) {
       pCanvas->draw_indexed(spr.indexed, spr.width, spr.height,
                             palette->rgb565.data(), palette->alpha.data(),
-                            remap, rcSrc, rcDest, iFlags, colour_mod);
+                            remap, rcSrc, rcDest, iFlags, colour_mod,
+                            spr.row_bounds);
     } else if (colour_mod == no_colour_mod) {
       pCanvas->draw(pTexture, &rcSrc, &rcDest, iFlags);
     } else {

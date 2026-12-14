@@ -322,7 +322,7 @@ void sound_player::populate_from(sound_archive* pArchive) {
 }
 
 Mix_Chunk* sound_player::get_chunk(size_t iIndex) {
-  constexpr size_t sound_cache_budget = 4 * 1024 * 1024;
+  constexpr size_t sound_cache_budget = 2 * 1024 * 1024;
   if (iIndex >= sound_count || archive == nullptr) return nullptr;
   if (sounds[iIndex]) return sounds[iIndex];
 

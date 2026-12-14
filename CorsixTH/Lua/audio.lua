@@ -240,35 +240,55 @@ function Audio:initSpeech(speech_file)
   if self.speech_file_name == speech_file then
     return
   end
-  local archive_data, err = load_sound_file(speech_file)
+  -- Open a sound archive: from its file if this build can (it then reads the
+  -- sounds when they are played, which saves memory), else from memory.
+  local function open_archive(file)
+    local archive = TH.soundArchive()
+    if archive.loadFile and not self.app.fs.provider then
+      local path = self.app.fs:_getFilePath("Sound", "Data", file)
+      if path and archive:loadFile(path) then
+        return archive
+      end
+    end
+    local data, e = load_sound_file(file)
+    if not data then
+      return nil, e
+    end
+    if data:sub(1, 3) == "RNC" then
+      data = assert(rnc.decompress(data))
+    end
+    if not archive:load(data) then
+      return false
+    end
+    return archive
+  end
+
+  local archive, err = open_archive(speech_file)
 
   -- If sound file not found and language chosen is not English,
   -- maybe we can have more chance loading English sounds
-  if not archive_data and speech_file ~= "Sound-0.dat" and self.app.good_install_folder then
+  if archive == nil and speech_file ~= "Sound-0.dat" and self.app.good_install_folder then
     if self.speech_file_name == "Sound-0.dat" then
       return
     end
     print("Notice: Attempt to load English sounds as no SOUND/DATA/" .. speech_file .. " file found")
     speech_file = "Sound-0.dat"
-    archive_data = load_sound_file(speech_file)
+    archive, err = open_archive(speech_file)
   end
 
   self.sound_archive = nil
   self.sound_fx = nil
   self.speech_file_name = nil
 
-  if not archive_data then
+  if archive == nil then
     if self.app.good_install_folder then
       print("Notice: No sound effects as no SOUND/DATA/".. speech_file ..
           " file could be found / opened.")
-      print("The reported error was: ".. err)
+      print("The reported error was: ".. tostring(err))
     end
   else
-    if archive_data:sub(1, 3) == "RNC" then
-      archive_data = assert(rnc.decompress(archive_data))
-    end
-    self.sound_archive = TH.soundArchive()
-    if not self.sound_archive:load(archive_data) then
+    self.sound_archive = archive or nil
+    if not archive then
       print("Notice: No sound effects as SOUND/DATA/" .. speech_file .. " could not be loaded")
       if #self.background_playlist == 0 then
         self.not_loaded = true

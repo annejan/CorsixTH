@@ -87,6 +87,58 @@ bool sound_archive::load_from_th_file(const uint8_t* pData,
   return true;
 }
 
+sound_archive::~sound_archive() {
+  if (file) std::fclose(file);
+}
+
+bool sound_archive::load_from_file(const char* sPath) {
+  if (file) std::fclose(file);
+  file = std::fopen(sPath, "rb");
+  sound_files.clear();
+  data.clear();
+  if (!file) return false;
+  auto read_at = [this](size_t pos, void* dst, size_t len) {
+    return std::fseek(file, static_cast<long>(pos), SEEK_SET) == 0 &&
+           std::fread(dst, 1, len, file) == len;
+  };
+  bool ok = std::fseek(file, 0, SEEK_END) == 0;
+  long end = ok ? std::ftell(file) : -1;
+  file_size = end > 0 ? static_cast<size_t>(end) : 0;
+  uint8_t word[4];
+  std::vector<uint8_t> header(archive_header_size);
+  ok = ok && file_size >= sizeof(uint32_t) + archive_header_size &&
+       read_at(file_size - sizeof(uint32_t), word, 4);
+  size_t headerPosition = ok ? bytes_to_uint32_le(word) : 0;
+  ok = ok && headerPosition < file_size - archive_header_size &&
+       read_at(headerPosition, header.data(), archive_header_size);
+  size_t tablePosition = 0, tableLength = 0;
+  if (ok) {
+    tablePosition = bytes_to_uint32_le(header.data() +
+                                       archive_header_table_position_offset);
+    tableLength =
+        bytes_to_uint32_le(header.data() + archive_header_table_length_offset);
+    ok = tablePosition + tableLength <= file_size;
+  }
+  std::vector<uint8_t> table(tableLength);
+  ok = ok && read_at(tablePosition, table.data(), tableLength);
+  if (!ok) {
+    std::fclose(file);
+    file = nullptr;
+    return false;
+  }
+  for (size_t offset = 0; offset + sound_entry_size <= tableLength;
+       offset += sound_entry_size) {
+    sound_dat_sound_info soundInfo{
+        {},
+        bytes_to_uint32_le(table.data() + offset + sound_entry_position_offset),
+        bytes_to_uint32_le(table.data() + offset + sound_entry_length_offset)};
+    std::copy_n(table.data() + offset, soundInfo.sound_name.size(),
+                soundInfo.sound_name.begin());
+    sound_files.push_back(soundInfo);
+  }
+  return true;
+}
+
 size_t sound_archive::get_number_of_sounds() const {
   return sound_files.size();
 }
@@ -195,6 +247,17 @@ SDL_RWops* sound_archive::load_sound(size_t iIndex) {
   }
 
   sound_dat_sound_info pFile = sound_files[iIndex];
+  if (file) {
+    if (static_cast<size_t>(pFile.position) + pFile.length > file_size ||
+        std::fseek(file, static_cast<long>(pFile.position), SEEK_SET) != 0) {
+      return nullptr;
+    }
+    data.resize(pFile.length);
+    if (std::fread(data.data(), 1, pFile.length, file) != pFile.length) {
+      return nullptr;
+    }
+    return SDL_RWFromConstMem(data.data(), static_cast<int>(pFile.length));
+  }
   return SDL_RWFromConstMem(data.data() + pFile.position,
                             static_cast<int>(pFile.length));
 }
@@ -246,23 +309,43 @@ void sound_player::populate_from(sound_archive* pArchive) {
   delete[] sounds;
   sounds = nullptr;
   sound_count = 0;
+  loaded_bytes = 0;
+  loaded_order.clear();
+  archive = pArchive;
 
   if (pArchive == nullptr) return;
 
-  sounds = new Mix_Chunk*[pArchive->get_number_of_sounds()];
-  for (; sound_count < pArchive->get_number_of_sounds(); ++sound_count) {
-    sounds[sound_count] = nullptr;
-    if (SDL_RWops* pRwop = pArchive->load_sound(sound_count)) {
-      sounds[sound_count] = Mix_LoadWAV_RW(pRwop, 1);
-      if (sounds[sound_count]) {
-        Mix_VolumeChunk(sounds[sound_count], MIX_MAX_VOLUME);
-      }
-    }
+  // Sounds are loaded when first played, and the oldest are dropped again
+  // when they take more than sound_cache_budget bytes.
+  sound_count = pArchive->get_number_of_sounds();
+  sounds = new Mix_Chunk*[sound_count]();
+}
+
+Mix_Chunk* sound_player::get_chunk(size_t iIndex) {
+  constexpr size_t sound_cache_budget = 4 * 1024 * 1024;
+  if (iIndex >= sound_count || archive == nullptr) return nullptr;
+  if (sounds[iIndex]) return sounds[iIndex];
+
+  SDL_RWops* pRwop = archive->load_sound(iIndex);
+  if (!pRwop) return nullptr;
+  Mix_Chunk* chunk = Mix_LoadWAV_RW(pRwop, 1);
+  if (!chunk) return nullptr;
+  Mix_VolumeChunk(chunk, MIX_MAX_VOLUME);
+  sounds[iIndex] = chunk;
+  loaded_bytes += chunk->alen;
+  loaded_order.push_back(iIndex);
+  while (loaded_bytes > sound_cache_budget && loaded_order.size() > 1) {
+    size_t oldest = loaded_order.front();
+    loaded_order.erase(loaded_order.begin());
+    loaded_bytes -= sounds[oldest]->alen;
+    Mix_FreeChunk(sounds[oldest]);  // Stops it if it is still playing.
+    sounds[oldest] = nullptr;
   }
+  return chunk;
 }
 
 uint32_t sound_player::play(size_t iIndex, double dVolume, int loops) {
-  if (iIndex >= sound_count || !sounds[iIndex]) {
+  if (iIndex >= sound_count) {
     return null_handle;
   }
 
@@ -279,7 +362,7 @@ uint32_t sound_player::play_at(size_t iIndex, int iX, int iY, int loops) {
 
 uint32_t sound_player::play_at(size_t iIndex, double dVolume, int iX, int iY,
                                int loops) {
-  if (iIndex >= sound_count || !sounds[iIndex]) {
+  if (iIndex >= sound_count) {
     return null_handle;
   }
 
@@ -352,13 +435,15 @@ void sound_player::release_channel(int iChannel) {
 }
 
 uint32_t sound_player::play_raw(size_t iIndex, int iVolume, int loops) {
+  Mix_Chunk* chunk = get_chunk(iIndex);
+  if (!chunk) return null_handle;
   int iChannel = reserve_channel();
   if (iChannel < 0) {
     return null_handle;
   }
 
   Mix_Volume(iChannel, iVolume);
-  Mix_PlayChannel(iChannel, sounds[iIndex], loops);
+  Mix_PlayChannel(iChannel, chunk, loops);
 
   return channels[iChannel];
 }

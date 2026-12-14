@@ -25,6 +25,13 @@ SOFTWARE.
 
 #include "config.h"
 
+// Platforms without a GPU or SDL renderer draw with th_gfx_soft instead.
+#ifdef CORSIX_TH_USE_SOFT_RENDERER
+#include "th_gfx_soft.h"
+#else
+
+#include "config.h"
+
 #include <SDL.h>
 
 #include <array>
@@ -747,4 +754,5 @@ class line_sequence {
   uint8_t red{0}, green{0}, blue{0}, alpha{255};
 };
 
+#endif  // CORSIX_TH_USE_SOFT_RENDERER
 #endif  // CORSIX_TH_TH_GFX_SDL_H_

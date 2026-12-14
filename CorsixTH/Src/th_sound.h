@@ -28,13 +28,23 @@ SOFTWARE.
 #include <SDL_rwops.h>
 
 #include <array>
+#include <cstdio>
 #include <mutex>
 #include <vector>
 
 //! Utility class for accessing Theme Hospital's SOUND-0.DAT
 class sound_archive {
  public:
+  sound_archive() = default;
+  sound_archive(const sound_archive&) = delete;
+  sound_archive& operator=(const sound_archive&) = delete;
+  ~sound_archive();
+
   bool load_from_th_file(const uint8_t* pData, size_t iDataLength);
+
+  //! Read only the table of an archive file, and the sounds when they are
+  //! asked for: for platforms with little memory.
+  bool load_from_file(const char* sPath);
 
   //! Returns the number of sounds present in the archive
   size_t get_number_of_sounds() const;
@@ -47,7 +57,9 @@ class sound_archive {
 
   //! Opens the sound at a given index into an SDL_RWops structure
   /*!
-      The caller is responsible for closing/freeing the result.
+      The caller is responsible for closing/freeing the result. For an
+      archive opened with load_from_file(), the result is valid until the
+      next call.
   */
   SDL_RWops* load_sound(size_t iIndex);
 
@@ -60,6 +72,8 @@ class sound_archive {
 
   std::vector<uint8_t> data;
   std::vector<sound_dat_sound_info> sound_files;
+  std::FILE* file{nullptr};  ///< The archive file (load_from_file).
+  size_t file_size{0};
 };
 
 class sound_player {
@@ -160,8 +174,14 @@ class sound_player {
   //! playing.
   int playing_channel_for_handle(uint32_t handle);
 
+  //! The sound, loaded from the archive when first played.
+  Mix_Chunk* get_chunk(size_t iIndex);
+
   Mix_Chunk** sounds;
   size_t sound_count;
+  sound_archive* archive{nullptr};
+  size_t loaded_bytes{0};               ///< Bytes of loaded sounds.
+  std::vector<size_t> loaded_order;     ///< Loaded sounds, oldest first.
   int camera_x;
   int camera_y;
   double camera_radius;

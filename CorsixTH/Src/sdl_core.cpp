@@ -231,8 +231,20 @@ int l_get_ticks(lua_State* L) {
   return 1;
 }
 
-constexpr std::array<luaL_Reg, 8> sdllib{
+//! Tell SDL whether a text box has the keyboard (an on-screen keyboard, or
+//! keys that double as mouse buttons, can depend on it).
+int l_text_input(lua_State* L) {
+  if (lua_toboolean(L, 1)) {
+    SDL_StartTextInput();
+  } else {
+    SDL_StopTextInput();
+  }
+  return 0;
+}
+
+constexpr std::array<luaL_Reg, 9> sdllib{
     {{"init", l_init},
+     {"textInput", l_text_input},
      {"quit", l_quit},
      {"getTicks", l_get_ticks},
      {"getKeyModifiers", l_get_key_modifiers},

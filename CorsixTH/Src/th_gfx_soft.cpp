@@ -1292,20 +1292,64 @@ bool sprite_sheet::hit_test_sprite(size_t iSprite, int iX, int iY,
   return palette::get_alpha(iCol) != 0;
 }
 
-cursor::~cursor() = default;
+namespace {
+const cursor* cursor_in_use = nullptr;
+}  // namespace
+
+cursor::~cursor() {
+  if (cursor_in_use == this) {
+    th_soft_cursor_set(nullptr, nullptr, 0, 0, 0, 0);
+    cursor_in_use = nullptr;
+  }
+}
 
 bool cursor::create_from_sprite(sprite_sheet* pSheet, size_t iSprite,
                                 int iHotspotX, int iHotspotY) {
-  return false;  // Lua draws the cursor as a sprite.
+  if (pSheet == nullptr || iSprite >= pSheet->sprite_count ||
+      pSheet->palette == nullptr) {
+    return false;
+  }
+  const sprite_sheet::sprite& spr = pSheet->sprites[iSprite];
+  if (spr.indexed == nullptr || spr.width <= 0 || spr.height <= 0) {
+    return false;
+  }
+  // The platform must be able to draw it; else Lua draws the sprite.
+  if (!th_soft_cursor_supported()) return false;
+  size_t n = static_cast<size_t>(spr.width) * spr.height;
+  pixels.resize(n);
+  alpha.resize(n);
+  for (size_t i = 0; i < n; ++i) {
+    uint8_t idx = spr.indexed[i];
+    pixels[i] = pSheet->palette->rgb565[idx];
+    alpha[i] = pSheet->palette->alpha[idx];
+  }
+  width = spr.width;
+  height = spr.height;
+  hotspot_x = iHotspotX;
+  hotspot_y = iHotspotY;
+  sheet = pSheet;
+  sprite_index = iSprite;
+  return true;
 }
 
-void cursor::use(render_target* pTarget) {}
+void cursor::use(render_target* pTarget) {
+  cursor_in_use = this;
+  th_soft_cursor_set(pixels.data(), alpha.data(), width, height, hotspot_x,
+                     hotspot_y);
+}
 
 bool cursor::set_position(render_target* pTarget, int iX, int iY) {
+  // The pointer has moved (not: move it). The platform already draws it
+  // where the mouse is, so no new frame is needed.
   return false;
 }
 
-void cursor::draw(render_target* pCanvas, int iX, int iY) {}
+void cursor::draw(render_target* pCanvas, int iX, int iY) {
+  if (sheet != nullptr) {
+    sheet->draw_sprite(pCanvas, sprite_index, iX - hotspot_x, iY - hotspot_y,
+                       0);
+  }
+}
 
 
 line_sequence::line_sequence() { move_to(0.0, 0.0); }

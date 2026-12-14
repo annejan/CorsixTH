@@ -40,6 +40,14 @@ SOFTWARE.
 extern "C" uint16_t* th_soft_frame_begin(int width, int height, int* stride);
 //! The frame is complete: show it.
 extern "C" void th_soft_frame_end(void);
+//! The platform draws the mouse cursor itself, over the finished frame, so it
+//! moves with the mouse and not with the game's frame rate. \p px and \p alpha
+//! are \p w x \p h, kept by the caller until the next call; nullptr: none.
+extern "C" void th_soft_cursor_set(const uint16_t* px, const uint8_t* alpha,
+                                  int w, int h, int hotspot_x, int hotspot_y);
+//! 0 when the platform can't draw a cursor: the game then draws it as a sprite.
+extern "C" int th_soft_cursor_supported(void);
+
 
 class cursor;
 class line_sequence;
@@ -691,6 +699,12 @@ class cursor {
  private:
   int hotspot_x{};
   int hotspot_y{};
+  int width{};
+  int height{};
+  sprite_sheet* sheet{nullptr};
+  size_t sprite_index{};
+  std::vector<uint16_t> pixels;
+  std::vector<uint8_t> alpha;
 };
 
 class line_sequence {

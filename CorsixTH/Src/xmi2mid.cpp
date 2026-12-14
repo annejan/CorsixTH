@@ -342,7 +342,7 @@ uint8_t* transcode_xmi_to_midi(const unsigned char* xmi_data, size_t xmi_length,
   // To get ticks per quarter note we need to invert microseconds per tick and
   // multiply by microseconds per quarter note, giving the formula below.
   long division = std::clamp(
-      std::lround(static_cast<long double>(iTempo) * xmi_ticks_per_microsecond),
+      std::lround(static_cast<double>(iTempo) * static_cast<double>(xmi_ticks_per_microsecond)),
       1L, 0x7FFFL);
   if (!bufOutput.write_big_endian_uint16(static_cast<uint16_t>(division)))
     return nullptr;

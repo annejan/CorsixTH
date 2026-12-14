@@ -1031,6 +1031,7 @@ function Textbox:setActive(active)
   end
 
   self.active = active
+  require("sdl").textInput(active)
   -- Update button if necessary
   if self.button.toggled ~= active then
     self.button:toggle()

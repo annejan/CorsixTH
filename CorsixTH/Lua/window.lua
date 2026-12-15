@@ -1530,14 +1530,10 @@ function Window:draw(canvas, x, y)
       end
     end
   end
-  if not class.is(self, UI) then -- prevent UI (sub)class from handling the textboxes too
+  -- Most windows have no text box: then the class check (every frame, for every window) is not needed.
+  if self.textboxes[1] and not class.is(self, UI) then -- prevent UI (sub)class from handling the textboxes too
     for _, box in ipairs(self.textboxes) do
       box:drawCursor(canvas, x, y)
-    end
-  end
-  if not class.is(self, UI) then -- prevent UI (sub)class from handling the hotkeyboxes too
-    for _, _ in ipairs(self.hotkeyboxes) do
-      -- Empty right now. Don't know if I need it. -- LEIGET
     end
   end
   if self.windows then
@@ -1934,7 +1930,7 @@ function Window:onTick()
       end
     end
   end
-  if not class.is(self, UI) then -- prevent UI (sub)class from handling the textboxes too
+  if self.textboxes[1] and not class.is(self, UI) then -- prevent UI (sub)class from handling the textboxes too
     for _, box in ipairs(self.textboxes) do
       box:onTick()
     end

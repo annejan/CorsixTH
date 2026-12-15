@@ -1502,6 +1502,10 @@ function Window:getRealXY()
   return self.x * s, self.y * s
 end
 
+-- The options of each panel's draw call: one table for all of them, filled in before each call (the sprite
+-- sheet reads it straight away), instead of a new table for each panel in each frame.
+local panel_draw_args = {}
+
 function Window:draw(canvas, x, y)
   local s = self.apply_ui_scale and TheApp.config.ui_scale or 1
   x, y = x + self.x * s, y + self.y * s
@@ -1513,13 +1517,15 @@ function Window:draw(canvas, x, y)
         if panel.custom_draw then
           panel:custom_draw(canvas, x, y)
         else
+          panel_draw_args.flags = panel.draw_flags
+          panel_draw_args.scaleFactor = s
           panel_sprites_draw(
               panel_sprites,
               canvas,
               panel.sprite_index,
               x + panel.x * s,
               y + panel.y * s,
-              { flags = panel.draw_flags, scaleFactor = s })
+              panel_draw_args)
         end
       end
     end
